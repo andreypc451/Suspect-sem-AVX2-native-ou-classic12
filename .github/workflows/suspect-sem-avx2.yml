@@ -1,0 +1,60 @@
+name: Suspect Classic sem AVX2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Baixar codigo oficial v3.0.0
+        run: |
+          git clone --depth 1 --branch v3.0.0 https://github.com/DKSus17/Suspect.git src
+          if ($LASTEXITCODE) { throw 'git clone falhou' }
+
+      - name: Preparar Rust e DXC
+        run: |
+          $rust = (Select-String -Path src/engine/rust-toolchain.toml -Pattern '^channel\s*=\s*"([0-9.]+)"').Matches.Groups[1].Value
+          rustup toolchain install $rust --profile minimal --component rust-docs --no-self-update
+          if ($LASTEXITCODE) { throw 'Rust falhou' }
+          "RUSTUP_TOOLCHAIN=$rust" >> $env:GITHUB_ENV
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\10.0.26100.0\x64'
+          if (!(Test-Path "$sdk\dxc.exe")) { throw 'DXC nao encontrado' }
+          "DXC=$sdk\dxc.exe" >> $env:GITHUB_ENV
+          $sdk >> $env:GITHUB_PATH
+
+      - name: Compilar o motor sem AVX2
+        run: ./src/scripts/build-engine.ps1 -CpuTarget x86-64-v2
+
+      - name: Montar o pacote
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $base = 'https://github.com/DKSus17/Suspect/releases/download/v3.0.0'
+          Invoke-WebRequest "$base/Suspect-Classic-3.0.0.zip" -OutFile official.zip
+          Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile sums.txt
+          $hash = (Get-FileHash official.zip -Algorithm SHA256).Hash.ToLower()
+          if (-not (Select-String -Quiet -SimpleMatch $hash sums.txt)) { throw 'Checksum errado' }
+          Expand-Archive official.zip package
+          $built = Get-ChildItem src/build/engine -Directory | Select-Object -First 1
+          Copy-Item "$($built.FullName)/suspect-classic.exe" package/suspect-classic.exe -Force
+          Remove-Item package/suspect-classic-znver5.exe, package/suspect-classic-alderlake.exe -ErrorAction SilentlyContinue
+          $info = Get-Content package/build-info.json -Raw | ConvertFrom-Json -AsHashtable
+          $info.sha256 = (Get-FileHash package/suspect-classic.exe -Algorithm SHA256).Hash.ToLower()
+          $info.cpuTarget = 'x86-64-v2'
+          $info.tag = 'sem-avx2'
+          $info.built = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+          [IO.File]::WriteAllText("$PWD/package/build-info.json", ($info | ConvertTo-Json))
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Suspect-Classic-3.0.0-sem-avx2
+          path: package/
+          if-no-files-found: error
