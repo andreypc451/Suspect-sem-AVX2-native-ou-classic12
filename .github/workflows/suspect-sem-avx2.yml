@@ -14,10 +14,27 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - name: Baixar codigo oficial v3.0.0
+      - uses: actions/checkout@v4
+
+      - name: Baixar o Suspect 3.0.0 e aplicar o patch
         run: |
-          git clone --depth 1 --branch v3.0.0 https://github.com/DKSus17/Suspect.git src
+          $ErrorActionPreference = 'Stop'
+          git clone -c core.autocrlf=false --depth 1 --branch v3.0.0 https://github.com/DKSus17/Suspect.git src
           if ($LASTEXITCODE) { throw 'git clone falhou' }
+          $main = 'engine/apps/suspect/src/main.rs'
+          $lib = 'engine/crates/suspect-loader/src/lib.rs'
+          git -C src apply --ignore-whitespace "--exclude=$main" "--exclude=$lib" ../patches/suspect-no-avx2.patch
+          if ($LASTEXITCODE) { throw 'patch nao aplicou' }
+          function Add-Before($file, $line, $new) {
+            $path = "$PWD/src/$file"
+            $text = [IO.File]::ReadAllText($path)
+            $re = [regex]('(?m)^' + [regex]::Escape($line))
+            if (-not $re.IsMatch($text)) { throw "Nao achei '$line' em $file" }
+            [IO.File]::WriteAllText($path, $re.Replace($text, $new + $line, 1))
+          }
+          Add-Before $main 'mod dpi;' "#[cfg(windows)]`nmod ivy_bridge;`nmod ivy_bridge_rewriter;`n"
+          Add-Before $lib 'mod threads;' "mod ud2_traps;`n"
+          Add-Before $lib 'pub use tls::{' "pub use tls::{CodeSlab, patch_code};`npub use ud2_traps::register_ud2_traps;`n"
 
       - name: Preparar Rust e DXC
         run: |
@@ -31,7 +48,7 @@ jobs:
           $sdk >> $env:GITHUB_PATH
 
       - name: Compilar o motor sem AVX2
-        run: ./src/scripts/build-engine.ps1 -CpuTarget x86-64-v2
+        run: ./src/scripts/build-engine.ps1 -CpuTarget ivybridge -AllowDirty
 
       - name: Montar o pacote
         run: |
@@ -48,7 +65,8 @@ jobs:
           Remove-Item package/suspect-classic-znver5.exe, package/suspect-classic-alderlake.exe -ErrorAction SilentlyContinue
           $info = Get-Content package/build-info.json -Raw | ConvertFrom-Json -AsHashtable
           $info.sha256 = (Get-FileHash package/suspect-classic.exe -Algorithm SHA256).Hash.ToLower()
-          $info.cpuTarget = 'x86-64-v2'
+          $info.cpuTarget = 'ivybridge'
+          $info.dirty = $true
           $info.tag = 'sem-avx2'
           $info.built = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
           [IO.File]::WriteAllText("$PWD/package/build-info.json", ($info | ConvertTo-Json))
